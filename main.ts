@@ -1,18 +1,26 @@
-// Nonogram solver for make.fun nonogram-solver-01-run-20261202.
+// Nonogram solver v2 for make.fun nonogram-solver-01-run-20261202.
 //
-// Own implementation, written from first principles:
-//   * exact line solving by forward/backward dynamic programming over block
-//     placements (a cell is forced when every consistent placement agrees),
-//   * propagation of forced cells across rows and columns to a fixed point,
-//     driven by dirty-line flags so a trial only re-solves the lines it can
-//     affect,
-//   * probing: every unknown cell is tried both ways; a value that
-//     contradicts is ruled out, and cells both trials agree on are forced,
-//   * depth-first search branching on a single cell of the most constrained
-//     line, probing at every node,
-//   * a deterministic work budget (counted in line solves, never the clock),
-//     so two executions always write the same bytes; when the budget runs
-//     out a puzzle is answered with a format-valid greedy completion.
+// Own implementation, written from first principles. Pipeline per puzzle:
+//   1. exact line solving by forward/backward DP over block placements,
+//      propagation to a fixed point (dirty-line driven), single-cell
+//      probing and depth-first search on the most constrained line
+//      (the v1 solver: solves the small and medium tiers);
+//   2. for the large tier, belief propagation over the row/column factor
+//      graph: each line's factor runs a weighted forward/backward DP and
+//      returns cavity log-odds marginals; messages are damped and clamped,
+//      iterated to a fixed point (or a sweep cap). The planted solution is
+//      essentially unique, so the exact marginals are near 0/1 and BP's
+//      beliefs are strongly informative (a belief-sign grid is typically
+//      within a few dozen cells of a solution);
+//   3. repair of the belief-sign grid by min-conflicts local search
+//      (0/1 violated-line cost, then a min-flips-to-satisfy cost), with
+//      seeded deterministic restarts;
+//   4. a format-valid greedy completion as a fallback, so every puzzle is
+//      always answered in the stated format.
+//
+// Determinism: every budget is counted in abstract work units, never the
+// wall clock, and every random choice comes from a seeded generator, so
+// two executions write the same bytes.
 //
 // Usage: node /bot/main.ts  (reads /input/<id>/puzzle.txt, writes
 // /output/<id>/solution.txt; MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR
@@ -27,10 +35,11 @@ const EMPTY = 2;
 // ---------------------------------------------------------------------------
 // Work budget: counted in abstract work units, never wall-clock time, so the
 // program is deterministic. One line solve costs roughly (blocks+1)*(len+1)
-// units. Calibrated on the dev machine so the whole set stays far inside
-// the 60 s wall budget.
+// units; a BP line DP costs about 4x that (forward + backward + marginals).
+// Calibrated on the dev machine so the whole set stays far inside the
+// 60 s wall budget.
 // ---------------------------------------------------------------------------
-const TOTAL_WORK_BUDGET = 400000000;
+const TOTAL_WORK_BUDGET = 600000000;
 const PER_PUZZLE_WORK_CAP = 150000000;
 // Most work a single probe() call may spend at one search node.
 const PROBE_WORK_CAP = 120000000;
@@ -41,6 +50,16 @@ const ROOT_PROBE_CAP = 120000000;
 // cascade nothing there) and depth-first search cannot crack it: give up
 // on it at once instead of burning the budget node by node.
 const ABORT_UNKNOWN_FRACTION = 0.25;
+// Puzzles up to this many cells take the v1 path first; larger ones take
+// the BP path first (the 40-50 tier tops out at 2500 cells, the 60-70
+// tier starts at 3600).
+const V1_FIRST_MAX_CELLS = 2600;
+// BP sweep cap (beliefs stabilise well before this on the large tier).
+const BP_MAX_SWEEPS = 100;
+// BP damping (fraction of the newly computed message kept).
+const BP_DAMP = 0.5;
+// BP message clamp (log-odds).
+const BP_CLAMP = 25;
 
 class Budget {
   constructor(limit) {
@@ -54,6 +73,16 @@ class Budget {
   get exceeded() {
     return this.used > this.limit;
   }
+}
+
+// Deterministic seeded generator (mulberry32).
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +120,7 @@ function cluesEqual(a, b) {
 }
 
 // ---------------------------------------------------------------------------
-// Solver: one puzzle, with reusable scratch buffers.
+// Solver: one puzzle, with reusable scratch buffers (the v1 exact solver).
 // ---------------------------------------------------------------------------
 class Solver {
   constructor(puzzle, budget) {
@@ -529,6 +558,418 @@ class Solver {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Belief propagation over the row/column factor graph.
+//
+// Variables are the cells; each row and each column is a factor, uniform
+// over the placements consistent with its clue. Messages are log-odds.
+// A row factor's message to a cell is computed by a weighted
+// forward/backward DP over the row's placements (weights: the column
+// messages), with the cell's own weight removed (cavity). Damping and a
+// clamp keep loopy BP from diverging. Work is counted in the shared
+// budget: one line DP costs 4x a line solve (forward + backward +
+// marginals).
+// ---------------------------------------------------------------------------
+const BP_NEG = -1e100;
+
+function bpLogAddExp(a, b) {
+  if (a === BP_NEG) return b;
+  if (b === BP_NEG) return a;
+  const d = a - b;
+  if (d > 30) return a;
+  if (d < -30) return b;
+  return (d > 0 ? a : b) + Math.log1p(Math.exp(-Math.abs(d)));
+}
+
+class BP {
+  constructor(puzzle, budget) {
+    this.p = puzzle;
+    this.budget = budget;
+    const { width: W, height: H, rows, cols } = puzzle;
+    this.W = W;
+    this.H = H;
+    this.maxL = Math.max(W, H);
+    let maxK = 0;
+    for (const c of rows) maxK = Math.max(maxK, c.length);
+    for (const c of cols) maxK = Math.max(maxK, c.length);
+    this.maxK = maxK;
+    this.fwd = new Float64Array((maxK + 1) * (this.maxL + 1));
+    this.bwd = new Float64Array((maxK + 1) * (this.maxL + 2));
+    this.P0 = new Float64Array(this.maxL + 1);
+    this.P1 = new Float64Array(this.maxL + 1);
+    this.l0 = new Float64Array(this.maxL);
+    this.l1 = new Float64Array(this.maxL);
+    this.msg = new Float64Array(this.maxL);
+  }
+
+  // Weighted line DP: returns the factor->cell log-odds for every cell of
+  // the line (cavity: each cell's own incoming weight removed), or null on
+  // contradiction (no placement has positive weight).
+  lineMessages(clue, l0, l1, L) {
+    const k = clue.length;
+    const { fwd, bwd, P0, P1 } = this;
+    if (!this.budget.add(4 * (k + 1) * (L + 1))) return null;
+    P0[0] = 0; P1[0] = 0;
+    for (let i = 0; i < L; i++) {
+      P0[i + 1] = P0[i] + l0[i];
+      P1[i + 1] = P1[i] + l1[i];
+    }
+    const S = L + 1, S2 = L + 2;
+    for (let i = 0; i <= L; i++) fwd[i] = P0[i];
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1];
+      const base = j * S, prev = (j - 1) * S;
+      fwd[base] = BP_NEG;
+      for (let i = 1; i <= L; i++) {
+        let v = fwd[base + i - 1] + l0[i - 1];
+        const s = i - len;
+        if (s >= 0) {
+          const block = P1[i] - P1[s];
+          if (block > BP_NEG / 2) {
+            const left = j === 1 ? fwd[s] : (s >= 1 ? fwd[prev + s - 1] + l0[s - 1] : BP_NEG);
+            if (left > BP_NEG / 2) v = bpLogAddExp(v, left + block);
+          }
+        }
+        fwd[base + i] = v;
+      }
+    }
+    if (fwd[k * S + L] <= BP_NEG / 2) return null;
+    for (let i = 0; i <= L; i++) bwd[k * S2 + i] = P0[L] - P0[i];
+    for (let j = k - 1; j >= 0; j--) {
+      const len = clue[j];
+      const base = j * S2, next = (j + 1) * S2;
+      bwd[base + L] = BP_NEG;
+      for (let i = L - 1; i >= 0; i--) {
+        let v = bwd[base + i + 1] + l0[i];
+        const e = i + len;
+        if (e <= L) {
+          const block = P1[e] - P1[i];
+          if (block > BP_NEG / 2) {
+            const right = j === k - 1 ? bwd[k * S2 + e] : (e < L ? bwd[next + e + 1] + l0[e] : BP_NEG);
+            if (right > BP_NEG / 2) v = bpLogAddExp(v, right + block);
+          }
+        }
+        bwd[base + i] = v;
+      }
+    }
+    const msg = this.msg;
+    for (let c = 0; c < L; c++) {
+      let le = BP_NEG;
+      for (let j = 0; j <= k; j++) {
+        const a = fwd[j * S + c], b = bwd[j * S2 + c + 1];
+        if (a > BP_NEG / 2 && b > BP_NEG / 2) le = bpLogAddExp(le, a + l0[c] + b);
+      }
+      let lf = BP_NEG;
+      for (let j = 0; j < k; j++) {
+        const len = clue[j];
+        const sMin = Math.max(0, c - len + 1), sMax = Math.min(c, L - len);
+        for (let s = sMin; s <= sMax; s++) {
+          const e = s + len;
+          const block = P1[e] - P1[s];
+          if (block <= BP_NEG / 2) continue;
+          const left = j === 0 ? P0[s] : (s >= 1 ? fwd[j * S + s - 1] + l0[s - 1] : BP_NEG);
+          if (left <= BP_NEG / 2) continue;
+          const right = j === k - 1 ? bwd[k * S2 + e] : (e < L ? bwd[(j + 1) * S2 + e + 1] + l0[e] : BP_NEG);
+          if (right <= BP_NEG / 2) continue;
+          lf = bpLogAddExp(lf, left + block + right);
+        }
+      }
+      msg[c] = (lf - l1[c]) - (le - l0[c]);
+    }
+    return msg;
+  }
+
+  // Run BP on `grid` (UNKNOWN/FILLED/EMPTY; known cells are clamped).
+  // Returns {mR, mC, sweeps, converged, contradiction}: mR/mC are the
+  // row->cell and column->cell log-odds; the belief log-odds of a cell is
+  // mR + mC. Stops on convergence, the sweep cap, contradiction, or the
+  // work budget.
+  run(grid, maxSweeps) {
+    const { width: W, height: H, rows, cols } = this.p;
+    const N = W * H;
+    const mR = new Float64Array(N);
+    const mC = new Float64Array(N);
+    const { l0, l1 } = this;
+    let sweeps = 0;
+    let converged = false;
+    let contradiction = false;
+    for (let s = 0; s < maxSweeps; s++) {
+      sweeps++;
+      let maxDelta = 0;
+      for (let y = 0; y < H; y++) {
+        let unk = 0;
+        for (let x = 0; x < W; x++) if (grid[y * W + x] === UNKNOWN) unk++;
+        if (unk === 0) continue;
+        for (let x = 0; x < W; x++) {
+          const v = grid[y * W + x];
+          if (v === FILLED) { l0[x] = BP_NEG; l1[x] = 0; }
+          else if (v === EMPTY) { l0[x] = 0; l1[x] = BP_NEG; }
+          else { l0[x] = 0; l1[x] = Math.max(-BP_CLAMP, Math.min(BP_CLAMP, mC[y * W + x])); }
+        }
+        const msg = this.lineMessages(rows[y], l0, l1, W);
+        if (!msg) {
+          if (this.budget.exceeded) break;
+          contradiction = true; break;
+        }
+        for (let x = 0; x < W; x++) {
+          if (grid[y * W + x] !== UNKNOWN) continue;
+          const nv = Math.max(-BP_CLAMP, Math.min(BP_CLAMP, mR[y * W + x] * (1 - BP_DAMP) + msg[x] * BP_DAMP));
+          const d = Math.abs(nv - mR[y * W + x]);
+          if (d > maxDelta) maxDelta = d;
+          mR[y * W + x] = nv;
+        }
+        if (this.budget.exceeded) break;
+      }
+      if (contradiction || this.budget.exceeded) break;
+      for (let x = 0; x < W; x++) {
+        let unk = 0;
+        for (let y = 0; y < H; y++) if (grid[y * W + x] === UNKNOWN) unk++;
+        if (unk === 0) continue;
+        for (let y = 0; y < H; y++) {
+          const v = grid[y * W + x];
+          if (v === FILLED) { l0[y] = BP_NEG; l1[y] = 0; }
+          else if (v === EMPTY) { l0[y] = 0; l1[y] = BP_NEG; }
+          else { l0[y] = 0; l1[y] = Math.max(-BP_CLAMP, Math.min(BP_CLAMP, mR[y * W + x])); }
+        }
+        const msg = this.lineMessages(cols[x], l0, l1, H);
+        if (!msg) {
+          if (this.budget.exceeded) break;
+          contradiction = true; break;
+        }
+        for (let y = 0; y < H; y++) {
+          if (grid[y * W + x] !== UNKNOWN) continue;
+          const nv = Math.max(-BP_CLAMP, Math.min(BP_CLAMP, mC[y * W + x] * (1 - BP_DAMP) + msg[y] * BP_DAMP));
+          const d = Math.abs(nv - mC[y * W + x]);
+          if (d > maxDelta) maxDelta = d;
+          mC[y * W + x] = nv;
+        }
+        if (this.budget.exceeded) break;
+      }
+      if (contradiction || this.budget.exceeded) break;
+      if (maxDelta < 0.01) { converged = true; break; }
+    }
+    return { mR, mC, sweeps, converged, contradiction };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Repair of a complete grid by local search. Cost helpers use the puzzle's
+// clues; `belief` (log-odds per cell) breaks ties toward the cells BP is
+// least sure about.
+// ---------------------------------------------------------------------------
+function lineBadCells(cells, clue) {
+  let run = 0, j = 0;
+  for (let i = 0; i < cells.length; i++) {
+    if (cells[i] === FILLED) run++;
+    else if (run > 0) {
+      if (j >= clue.length || clue[j] !== run) return true;
+      j++; run = 0;
+    }
+  }
+  if (run > 0) {
+    if (j >= clue.length || clue[j] !== run) return true;
+    j++;
+  }
+  return j !== clue.length;
+}
+
+// Minimum flips to make `cells` satisfy `clue` (exact DP).
+function minFlips(cells, clue, L, fwd, emptyPref, filledPref) {
+  const k = clue.length;
+  emptyPref[0] = 0; filledPref[0] = 0;
+  for (let i = 0; i < L; i++) {
+    emptyPref[i + 1] = emptyPref[i] + (cells[i] === EMPTY ? 1 : 0);
+    filledPref[i + 1] = filledPref[i] + (cells[i] === FILLED ? 1 : 0);
+  }
+  const S = L + 1;
+  for (let i = 0; i <= L; i++) fwd[i] = filledPref[i];
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const base = j * S, prev = (j - 1) * S;
+    fwd[base] = Infinity;
+    for (let i = 1; i <= L; i++) {
+      let v = fwd[base + i - 1] + (cells[i - 1] === FILLED ? 1 : 0);
+      const s = i - len;
+      if (s >= 0) {
+        const fillCost = emptyPref[i] - emptyPref[s];
+        const left = j === 1 ? fwd[s] : (s >= 1 ? fwd[prev + s - 1] + (cells[s - 1] === FILLED ? 1 : 0) : Infinity);
+        if (left < Infinity) v = Math.min(v, left + fillCost);
+      }
+      fwd[base + i] = v;
+    }
+  }
+  return fwd[k * S + L];
+}
+
+class Repair {
+  constructor(puzzle, budget) {
+    this.p = puzzle;
+    this.budget = budget;
+    const { width: W, height: H, rows, cols } = puzzle;
+    this.W = W;
+    this.H = H;
+    this.maxL = Math.max(W, H);
+    let maxK = 0;
+    for (const c of rows) maxK = Math.max(maxK, c.length);
+    for (const c of cols) maxK = Math.max(maxK, c.length);
+    this.fwd = new Float64Array((maxK + 1) * (this.maxL + 1));
+    this.eP = new Int32Array(this.maxL + 1);
+    this.fP = new Int32Array(this.maxL + 1);
+    this.rowCells = new Int8Array(W);
+    this.colCells = new Int8Array(H);
+  }
+
+  // Number of violated lines (0/1 per line).
+  cost01(g) {
+    const { width: W, height: H, rows, cols } = this.p;
+    let c = 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) this.rowCells[x] = g[y * W + x];
+      if (lineBadCells(this.rowCells, rows[y])) c++;
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) this.colCells[y] = g[y * W + x];
+      if (lineBadCells(this.colCells, cols[x])) c++;
+    }
+    return c;
+  }
+
+  isBadRow(g, y) {
+    const { width: W, rows } = this.p;
+    for (let x = 0; x < W; x++) this.rowCells[x] = g[y * W + x];
+    return lineBadCells(this.rowCells, rows[y]);
+  }
+
+  isBadCol(g, x) {
+    const { width: W, height: H, cols } = this.p;
+    for (let y = 0; y < H; y++) this.colCells[y] = g[y * W + x];
+    return lineBadCells(this.colCells, cols[x]);
+  }
+
+  // Min-conflicts repair with the 0/1 violated-line cost: pick a violated
+  // line, flip its best cell (lowest cost delta, weakest belief on ties),
+  // with occasional random-walk moves. Stops solved, on the step cap, on
+  // the work budget, or after `patience` steps without improvement.
+  // `g` is changed in place. Returns true when the grid verifies.
+  greedy01(g, belief, maxSteps, rng, patience) {
+    const { width: W, height: H } = this.p;
+    const rowBad = new Uint8Array(H);
+    const colBad = new Uint8Array(W);
+    let cost = 0;
+    for (let y = 0; y < H; y++) { rowBad[y] = this.isBadRow(g, y) ? 1 : 0; cost += rowBad[y]; }
+    for (let x = 0; x < W; x++) { colBad[x] = this.isBadCol(g, x) ? 1 : 0; cost += colBad[x]; }
+    let bestCost = cost, sinceBest = 0;
+    for (let step = 0; step < maxSteps; step++) {
+      if (cost === 0) return true;
+      if (this.budget.exceeded) return false;
+      const badLines = [];
+      for (let y = 0; y < H; y++) if (rowBad[y]) badLines.push(0, y);
+      for (let x = 0; x < W; x++) if (colBad[x]) badLines.push(1, x);
+      const pick = ((rng() * (badLines.length / 2)) | 0) * 2;
+      const kind = badLines[pick], idx = badLines[pick + 1];
+      let cell = -1;
+      if (rng() < 0.15) {
+        if (kind === 0) cell = idx * W + ((rng() * W) | 0);
+        else cell = ((rng() * H) | 0) * W + idx;
+      } else {
+        let bestD = Infinity, bestB = Infinity;
+        const consider = (y, x) => {
+          const i = y * W + x;
+          const oldRowBad = rowBad[y], oldColBad = colBad[x];
+          g[i] = g[i] === FILLED ? EMPTY : FILLED;
+          const nbRow = this.isBadRow(g, y) ? 1 : 0, nbCol = this.isBadCol(g, x) ? 1 : 0;
+          g[i] = g[i] === FILLED ? EMPTY : FILLED;
+          const d = (nbRow - oldRowBad) + (nbCol - oldColBad);
+          const b = Math.abs(belief[i]);
+          if (d < bestD || (d === bestD && b < bestB)) { bestD = d; bestB = b; cell = i; }
+        };
+        if (kind === 0) for (let x = 0; x < W; x++) consider(idx, x);
+        else for (let y = 0; y < H; y++) consider(y, idx);
+      }
+      const y = (cell / W) | 0, x = cell % W;
+      g[cell] = g[cell] === FILLED ? EMPTY : FILLED;
+      rowBad[y] = this.isBadRow(g, y) ? 1 : 0;
+      colBad[x] = this.isBadCol(g, x) ? 1 : 0;
+      cost = 0;
+      for (let yy = 0; yy < H; yy++) cost += rowBad[yy];
+      for (let xx = 0; xx < W; xx++) cost += colBad[xx];
+      if (cost < bestCost) { bestCost = cost; sinceBest = 0; } else sinceBest++;
+      if (sinceBest > patience) return false;
+    }
+    return cost === 0;
+  }
+
+  // Min-conflicts repair with the sum of per-line min-flips as the cost:
+  // a finer gradient than 0/1, which can cross plateaus the 0/1 cost
+  // cannot. Same stopping rules as greedy01.
+  greedyMF(g, belief, maxSteps, rng, patience) {
+    const { width: W, height: H, rows, cols } = this.p;
+    const { fwd, eP, fP } = this;
+    const rowCost = new Float64Array(H);
+    const colCost = new Float64Array(W);
+    const rc = (y) => {
+      for (let x = 0; x < W; x++) this.rowCells[x] = g[y * W + x];
+      return minFlips(this.rowCells, rows[y], W, fwd, eP, fP);
+    };
+    const cc = (x) => {
+      for (let y = 0; y < H; y++) this.colCells[y] = g[y * W + x];
+      return minFlips(this.colCells, cols[x], H, fwd, eP, fP);
+    };
+    let cost = 0;
+    for (let y = 0; y < H; y++) { rowCost[y] = rc(y); cost += rowCost[y]; }
+    for (let x = 0; x < W; x++) { colCost[x] = cc(x); cost += colCost[x]; }
+    let bestCost = cost, sinceBest = 0;
+    const tabu = new Int32Array(W * H);
+    for (let step = 0; step < maxSteps; step++) {
+      if (cost === 0) return true;
+      if (this.budget.exceeded) return false;
+      if (!this.budget.add(2000)) return false;
+      let nBad = 0;
+      for (let y = 0; y < H; y++) if (rowCost[y] > 0) nBad++;
+      for (let x = 0; x < W; x++) if (colCost[x] > 0) nBad++;
+      const pick = (rng() * nBad) | 0;
+      let kind = 0, idx = 0, seen = -1;
+      for (let y = 0; y < H; y++) if (rowCost[y] > 0) { seen++; if (seen === pick) { kind = 0; idx = y; break; } }
+      if (seen < pick) for (let x = 0; x < W; x++) if (colCost[x] > 0) { seen++; if (seen === pick) { kind = 1; idx = x; break; } }
+      let cell = -1;
+      if (rng() < 0.12) {
+        if (kind === 0) cell = idx * W + ((rng() * W) | 0);
+        else cell = ((rng() * H) | 0) * W + idx;
+      } else {
+        let bestD = Infinity, bestB = Infinity;
+        const consider = (y, x) => {
+          if (tabu[y * W + x] > step) return;
+          const i = y * W + x;
+          g[i] = g[i] === FILLED ? EMPTY : FILLED;
+          const d = (rc(y) - rowCost[y]) + (cc(x) - colCost[x]);
+          g[i] = g[i] === FILLED ? EMPTY : FILLED;
+          const b = Math.abs(belief[i]);
+          if (d < bestD || (d === bestD && b < bestB)) { bestD = d; bestB = b; cell = i; }
+        };
+        if (kind === 0) for (let x = 0; x < W; x++) consider(idx, x);
+        else for (let y = 0; y < H; y++) consider(y, idx);
+        if (cell < 0) {
+          if (kind === 0) cell = idx * W + ((rng() * W) | 0);
+          else cell = ((rng() * H) | 0) * W + idx;
+        }
+      }
+      const y = (cell / W) | 0, x = cell % W;
+      g[cell] = g[cell] === FILLED ? EMPTY : FILLED;
+      rowCost[y] = rc(y); colCost[x] = cc(x);
+      cost = 0;
+      for (let yy = 0; yy < H; yy++) cost += rowCost[yy];
+      for (let xx = 0; xx < W; xx++) cost += colCost[xx];
+      tabu[cell] = step + 7;
+      if (cost < bestCost) { bestCost = cost; sinceBest = 0; } else sinceBest++;
+      if (sinceBest > patience) return false;
+    }
+    return cost === 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-puzzle orchestration.
+// ---------------------------------------------------------------------------
 function gridText(puzzle, grid) {
   const out = [];
   for (let y = 0; y < puzzle.height; y++) {
@@ -539,6 +980,87 @@ function gridText(puzzle, grid) {
   return out.join('\n') + '\n';
 }
 
+// Solve one puzzle. Returns a complete grid (format-valid) and whether it
+// verifies against every clue.
+function solvePuzzle(puzzle, budget, seedBase) {
+  const { width: W, height: H } = puzzle;
+  const N = W * H;
+  const solver = new Solver(puzzle, budget);
+  const small = N <= V1_FIRST_MAX_CELLS;
+
+  if (small) {
+    // v1 path first: exact solving, probing, DFS.
+    const result = solver.solve();
+    if (result.solved) return { grid: result.grid, solved: true };
+    // Unsolved: keep the propagated grid for the BP path below.
+    var grid = result.grid;
+  } else {
+    const grid0 = new Int8Array(N);
+    const status = solver.fullPropagate(grid0);
+    if (status === 'solved') return { grid: grid0, solved: true };
+    var grid = grid0;
+  }
+
+  // BP path: beliefs over the propagated grid.
+  const bp = new BP(puzzle, budget);
+  const res = bp.run(grid, BP_MAX_SWEEPS);
+  if (res.contradiction) {
+    return { grid: solver.fallbackComplete(grid), solved: false };
+  }
+  // Even if the work budget ran out mid-BP, the beliefs computed so far
+  // are deterministic and usable; the repairs below check the budget and
+  // simply stop early when it is gone.
+  const belief = new Float64Array(N);
+  const beliefGrid = new Int8Array(N);
+  for (let i = 0; i < N; i++) {
+    if (grid[i] !== UNKNOWN) {
+      belief[i] = grid[i] === FILLED ? 50 : -50;
+      beliefGrid[i] = grid[i];
+    } else {
+      belief[i] = res.mR[i] + res.mC[i];
+      beliefGrid[i] = belief[i] > 0 ? FILLED : EMPTY;
+    }
+  }
+
+  const repair = new Repair(puzzle, budget);
+  let bestGrid = beliefGrid;
+  let bestCost = repair.cost01(beliefGrid);
+
+  // 0/1 min-conflicts repair, a few seeded restarts.
+  for (let r = 0; r < 2; r++) {
+    if (budget.exceeded) break;
+    const g = beliefGrid.slice();
+    const rng = mulberry32(seedBase + r * 7919);
+    const ok = repair.greedy01(g, belief, 20000, rng, 800);
+    const ver = ok && solver.verify(g);
+    if (ver) {
+      return { grid: g, solved: true };
+    }
+    const c = repair.cost01(g);
+    if (c < bestCost) { bestCost = c; bestGrid = g; }
+  }
+  // Min-flips min-conflicts repair, a few seeded restarts.
+  for (let r = 0; r < 2; r++) {
+    if (budget.exceeded) break;
+    const g = beliefGrid.slice();
+    const rng = mulberry32(seedBase + 100003 + r * 104729);
+    if (repair.greedyMF(g, belief, 1200, rng, 800) && solver.verify(g)) {
+      return { grid: g, solved: true };
+    }
+    const c = repair.cost01(g);
+    if (c < bestCost) { bestCost = c; bestGrid = g; }
+  }
+
+  // A large puzzle the BP path could not finish: if it never had the v1
+  // treatment, give it one now with whatever budget is left.
+  if (!small && !budget.exceeded) {
+    const result = solver.solve();
+    if (result.solved) return { grid: result.grid, solved: true };
+  }
+
+  return { grid: bestGrid, solved: false };
+}
+
 // ---------------------------------------------------------------------------
 // Main: solve every instance in the input directory, in id order.
 // ---------------------------------------------------------------------------
@@ -546,6 +1068,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const globalBudget = new Budget(TOTAL_WORK_BUDGET);
+let puzzleIndex = 0;
 for (const id of readdirSync(I).sort()) {
   let puzzle;
   try {
@@ -572,11 +1095,17 @@ for (const id of readdirSync(I).sort()) {
   const solver = new Solver(puzzle, perPuzzleBudget);
   let grid;
   try {
-    const result = solver.solve();
-    grid = result.solved ? result.grid : solver.fallbackComplete(result.grid);
+    const result = solvePuzzle(puzzle, perPuzzleBudget, 12345 + puzzleIndex * 1000003);
+    grid = result.solved ? result.grid : result.grid;
+    // Ensure the answer is a complete, format-valid grid even if the
+    // solver returned a partial one.
+    let hasUnknown = false;
+    for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) { hasUnknown = true; break; }
+    if (hasUnknown) grid = solver.fallbackComplete(grid);
   } catch {
     grid = solver.fallbackComplete(new Int8Array(puzzle.width * puzzle.height));
   }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, grid));
+  puzzleIndex++;
 }
